@@ -1,0 +1,176 @@
+name: Build StupidOS
+'on':
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - name: Build the image
+      run: |
+        cat > setup.sh <<'SETUPEOF'
+        #!/bin/bash
+        set -euxo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y bluez rfkill pipewire-audio pipewire-pulse wireplumber libspa-0.2-bluetooth pulseaudio-utils python3-dbus python3-gi
+        mkdir -p /etc/wireplumber/wireplumber.conf.d
+        cat > /etc/wireplumber/wireplumber.conf.d/50-lazarus.conf <<'STUPIDEOF'
+        wireplumber.profiles = {
+          main = {
+            monitor.bluez.seat-monitoring = disabled
+          }
+        }
+        STUPIDEOF
+        mkdir -p /usr/local/bin
+        cat > /usr/local/bin/lazarus-agent <<'STUPIDEOF'
+        #!/usr/bin/python3
+        import dbus, dbus.service, dbus.mainloop.glib
+        from gi.repository import GLib
+
+        NAME = "Lazarus 2006"
+        PATH = "/lazarus/agent"
+
+        class Agent(dbus.service.Object):
+            @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+            def AuthorizeService(self, device, uuid):
+                pass
+
+            @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
+            def RequestAuthorization(self, device):
+                pass
+
+            @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
+            def RequestConfirmation(self, device, passkey):
+                pass
+
+            @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+            def Cancel(self):
+                pass
+
+        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+        bus = dbus.SystemBus()
+        agent = Agent(bus, PATH)
+
+        props = dbus.Interface(bus.get_object("org.bluez", "/org/bluez/hci0"),
+                               "org.freedesktop.DBus.Properties")
+        for key, value in [("Powered", dbus.Boolean(True)),
+                           ("Alias", dbus.String(NAME)),
+                           ("DiscoverableTimeout", dbus.UInt32(0)),
+                           ("PairableTimeout", dbus.UInt32(0)),
+                           ("Pairable", dbus.Boolean(True)),
+                           ("Discoverable", dbus.Boolean(True))]:
+            props.Set("org.bluez.Adapter1", key, value)
+
+        manager = dbus.Interface(bus.get_object("org.bluez", "/org/bluez"),
+                                 "org.bluez.AgentManager1")
+        manager.RegisterAgent(PATH, "NoInputNoOutput")
+        manager.RequestDefaultAgent(PATH)
+        GLib.MainLoop().run()
+        STUPIDEOF
+        chmod 0755 /usr/local/bin/lazarus-agent
+        mkdir -p /etc/systemd/system
+        cat > /etc/systemd/system/lazarus-agent.service <<'STUPIDEOF'
+        [Unit]
+        Description=Lazarus Bluetooth pairing
+        Requires=bluetooth.service
+        After=bluetooth.service
+
+        [Service]
+        ExecStartPre=-/usr/sbin/rfkill unblock bluetooth
+        ExecStartPre=/bin/sleep 3
+        ExecStart=/usr/local/bin/lazarus-agent
+        Restart=always
+        RestartSec=5
+
+        [Install]
+        WantedBy=multi-user.target
+        STUPIDEOF
+        mkdir -p /usr/local/bin
+        cat > /usr/local/bin/lazarus-status <<'STUPIDEOF'
+        #!/bin/bash
+        while true; do
+          SINK=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^alsa_output/ && $2 !~ /hdmi/ {print $2; exit}')
+          if [ -n "$SINK" ] && [ "$SINK" != "$LAST" ]; then
+            pactl set-default-sink "$SINK"
+            pactl set-sink-volume "$SINK" 80%
+            LAST=$SINK
+          fi
+          clear
+          echo "=============================================="
+          echo "               STUPIDOS"
+          echo "=============================================="
+          if bluetoothctl show | grep -q "Discoverable: yes" \
+             && systemctl is-active --quiet lazarus-agent \
+             && systemctl --user is-active --quiet wireplumber \
+             && [ -n "$SINK" ]; then
+            echo " Your shit's all good. Bluetooth works."
+            echo " This device is called: Lazarus 2006"
+            echo " Connect your phone to it, go plug it into"
+            echo " your stereo, and you're good."
+          else
+            echo " Not ready yet. Checking again..."
+            echo " Aux output found: ${SINK:-no}"
+            echo " Pairing service: $(systemctl is-active lazarus-agent)"
+            echo " Audio service: $(systemctl --user is-active wireplumber)"
+          fi
+          sleep 5
+        done
+        STUPIDEOF
+        chmod 0755 /usr/local/bin/lazarus-status
+        mkdir -p /etc/profile.d
+        cat > /etc/profile.d/lazarus.sh <<'STUPIDEOF'
+        if [ "$(tty)" = "/dev/tty1" ]; then /usr/local/bin/lazarus-status; fi
+        STUPIDEOF
+        mkdir -p /etc/systemd/system/getty@tty1.service.d
+        rm -f /etc/systemd/system/getty@tty1.service.d/*
+        cat > /etc/systemd/system/getty@tty1.service.d/autologin.conf <<'STUPIDEOF'
+        [Service]
+        ExecStart=
+        ExecStart=-/sbin/agetty --autologin pi --noclear %I $TERM
+        STUPIDEOF
+        id pi >/dev/null 2>&1 || useradd -m -s /bin/bash pi
+        usermod -aG audio,video,bluetooth pi
+        passwd -l pi
+        echo stupidos > /etc/hostname
+        sed -i 's/raspberrypi/stupidos/g' /etc/hosts
+        sed -i 's/^#\?JustWorksRepairing.*/JustWorksRepairing = always/' /etc/bluetooth/main.conf
+        sed -i 's/^#\?Class *=.*/Class = 0x200414/' /etc/bluetooth/main.conf
+        mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/pi
+        systemctl --global enable pipewire pipewire-pulse wireplumber
+        systemctl enable bluetooth lazarus-agent getty@tty1
+        systemctl mask userconfig.service
+        mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled
+        apt-get clean
+        SETUPEOF
+        cat > build.sh <<'BUILDEOF'
+        set -euxo pipefail
+        curl -fL -o base.img.xz https://downloads.raspberrypi.com/raspios_lite_arm64_latest
+        xz -d base.img.xz
+        mv base.img stupidos.img
+        truncate -s +1500M stupidos.img
+        parted -s stupidos.img resizepart 2 100%
+        LOOP=$(losetup -fP --show stupidos.img)
+        e2fsck -fy ${LOOP}p2 || [ $? -le 1 ]
+        resize2fs ${LOOP}p2
+        mkdir -p root
+        mount ${LOOP}p2 root
+        mount ${LOOP}p1 root/boot/firmware
+        for m in dev dev/pts proc sys; do mount --bind /$m root/$m; done
+        mv root/etc/resolv.conf resolv.bak
+        cp /etc/resolv.conf root/etc/resolv.conf
+        printf '#!/bin/sh\nexit 101\n' > root/usr/sbin/policy-rc.d
+        chmod +x root/usr/sbin/policy-rc.d
+        cp setup.sh root/root/setup.sh
+        chroot root /bin/bash /root/setup.sh
+        rm root/root/setup.sh root/usr/sbin/policy-rc.d root/etc/resolv.conf
+        mv resolv.bak root/etc/resolv.conf
+        umount -R root
+        losetup -d $LOOP
+        xz -T0 -6 stupidos.img
+        BUILDEOF
+        sudo bash build.sh
+    - uses: actions/upload-artifact@v4
+      with:
+        name: StupidOS
+        path: stupidos.img.xz
+        compression-level: 0
